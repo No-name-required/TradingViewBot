@@ -1,0 +1,246 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════════
+//  TREND RIDER  —  EMA / RSI entries · ATR bracket exits · webhook JSON
+// ───────────────────────────────────────────────────────────────────────────────
+//  Sections
+//    1. INPUTS        every knob in one place
+//    2. INDICATORS    fast / slow / trend EMA, RSI, ATR
+//    3. SIGNALS       explicit, testable boolean conditions
+//    4. STATE         flat / long / short + live stop, target, risk
+//    5. ORDERS        risk-sized entry, OCO stop + target exit, optional trail
+//    6. WEBHOOK       JSON payload attached to every fill
+// ───────────────────────────────────────────────────────────────────────────────
+//  ALERT SETUP (TradingView)
+//    1. Add this strategy to the chart.
+//    2. Create Alert → Condition: "Trend Rider …" → "Order fills and alert() calls"
+//    3. Webhook URL: your execution engine
+//    4. Message:  {{strategy.order.alert_message}}
+//    5. Every fill then POSTs the JSON built by f_payload().
+// ═══════════════════════════════════════════════════════════════════════════════
+
+strategy(
+     title                   = "Trend Rider — EMA/RSI + ATR Bracket",
+     shorttitle              = "TrendRider",
+     overlay                 = true,
+     initial_capital         = 10000,
+     currency                = currency.USD,
+     default_qty_type        = strategy.percent_of_equity,
+     default_qty_value       = 10,
+     pyramiding              = 0,
+     commission_type         = strategy.commission.percent,
+     commission_value        = 0.04,
+     slippage                = 1,
+     calc_on_every_tick      = false,
+     process_orders_on_close = true)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  1. INPUTS
+// ═══════════════════════════════════════════════════════════════════════════════
+grpSig  = "① Signal engine"
+grpRisk = "② Risk management"
+grpHook = "③ Webhook"
+
+fastLen     = input.int(21,  "Fast EMA",              minval = 1,  group = grpSig)
+slowLen     = input.int(55,  "Slow EMA",              minval = 2,  group = grpSig)
+trendLen    = input.int(200, "Trend EMA (filter)",    minval = 1,  group = grpSig)
+useTrend    = input.bool(true, "Require trend alignment",          group = grpSig)
+
+rsiLen      = input.int(14,  "RSI length",            minval = 1,  group = grpSig)
+rsiLongMin  = input.float(50, "Longs need RSI >",     minval = 0,  maxval = 100, step = 1, group = grpSig)
+rsiShortMax = input.float(50, "Shorts need RSI <",    minval = 0,  maxval = 100, step = 1, group = grpSig)
+
+allowLong   = input.bool(true,  "Enable longs",                    group = grpSig)
+allowShort  = input.bool(false, "Enable shorts",                   group = grpSig)
+allowFlip   = input.bool(true,  "Reverse on opposite signal",      group = grpSig)
+
+atrLen      = input.int(14,   "ATR length",           minval = 1,  group = grpRisk)
+atrStop     = input.float(1.7, "Stop  = ATR ×",       minval = 0.1, step = 0.1, group = grpRisk)
+rrRatio     = input.float(2.2, "Target = risk ×",     minval = 0.1, step = 0.1, group = grpRisk)
+riskPct     = input.float(1.0, "Risk per trade (% equity)", minval = 0.1, maxval = 100, step = 0.1, group = grpRisk)
+maxLev      = input.float(3.0, "Max notional leverage", minval = 0.1, step = 0.5, group = grpRisk)
+useTrail    = input.bool(false, "Trail stop after 1R",             group = grpRisk)
+trailMult   = input.float(1.5, "Trail distance = ATR ×", minval = 0.1, step = 0.1, group = grpRisk)
+
+webhookKey  = input.string("iZ5qAYKQjfdxVT3JGWH7gJpOO1QtRGcWthSM2JPutvg", "Shared secret",       group = grpHook)
+showTable   = input.bool(true, "Show state panel",                 group = grpHook)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  2. INDICATORS
+// ═══════════════════════════════════════════════════════════════════════════════
+fastEMA  = ta.ema(close, fastLen)
+slowEMA  = ta.ema(close, slowLen)
+trendEMA = ta.ema(close, trendLen)
+rsiVal   = ta.rsi(close, rsiLen)
+atrVal   = ta.atr(atrLen)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  3. SIGNAL LOGIC  —  plain booleans, so each rule can be tested alone
+// ═══════════════════════════════════════════════════════════════════════════════
+trendUp   = not useTrend or close > trendEMA
+trendDown = not useTrend or close < trendEMA
+
+crossUp   = ta.crossover(fastEMA, slowEMA)
+crossDown = ta.crossunder(fastEMA, slowEMA)
+
+longSignal  = allowLong  and crossUp   and trendUp   and rsiVal > rsiLongMin
+shortSignal = allowShort and crossDown and trendDown and rsiVal < rsiShortMax
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  4. STATE  —  the strategy engine is the single source of truth
+// ═══════════════════════════════════════════════════════════════════════════════
+isLong  = strategy.position_size > 0
+isShort = strategy.position_size < 0
+isFlat  = strategy.position_size == 0
+
+var int   posState   = 0      //  1 long · -1 short · 0 flat
+var float entryPrice = na
+var float stopPrice  = na
+var float targetPrice= na
+var float riskDist   = na
+var float posQty     = na
+var int   entryBar   = na
+
+// Wipe the bracket when a trade is fully closed (transition into flat).
+if isFlat and posState != 0
+    entryPrice  := na
+    stopPrice   := na
+    targetPrice := na
+    riskDist    := na
+    posQty      := na
+    entryBar    := na
+
+posState := isLong ? 1 : isShort ? -1 : 0
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  5. WEBHOOK PAYLOAD
+// ═══════════════════════════════════════════════════════════════════════════════
+f_payload(string eventType, string side, float px, float qty, float sl, float tp) =>
+    string sPx  = na(px)  ? "null" : str.tostring(px,  format.mintick)
+    string sQty = na(qty) ? "0"    : str.tostring(qty, "#.####")
+    string sSl  = na(sl)  ? "null" : str.tostring(sl,  format.mintick)
+    string sTp  = na(tp)  ? "null" : str.tostring(tp,  format.mintick)
+    string a = '{"key":"'      + webhookKey       + '","event":"'   + eventType + '"'
+    string b = ',"side":"'     + side             + '","symbol":"'  + syminfo.ticker
+    string c = '","ticker":"'  + syminfo.tickerid + '","exchange":"' + syminfo.prefix + '"'
+    string d = ',"price":'     + sPx              + ',"qty":'       + sQty
+    string e = ',"stop_loss":' + sSl              + ',"take_profit":' + sTp
+    string f = ',"strategy":"TrendRider","timeframe":"' + timeframe.period + '"'
+    string g = ',"time":"'     + str.format_time(time, "yyyy-MM-dd'T'HH:mm:ss", "UTC") + 'Z"'
+    string h = ',"bar":'       + str.tostring(bar_index) + '}'
+    a + b + c + d + e + f + g + h
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  6. ENTRY  —  risk-based size, bracket stored in state
+// ═══════════════════════════════════════════════════════════════════════════════
+// A new trade is allowed when flat, or when the opposite side is open and flipping is on.
+// strategy.entry() reverses an open position automatically because pyramiding = 0.
+ready    = barstate.isconfirmed and not na(atrVal) and atrVal > 0 and close > 0
+canLong  = ready and not isLong  and (isFlat or allowFlip)
+canShort = ready and not isShort and (isFlat or allowFlip)
+
+if canLong and longSignal
+    float sl   = close - atrVal * atrStop
+    float dist = close - sl
+    float tp   = close + dist * rrRatio
+    float qR   = dist > 0 ? (strategy.equity * riskPct / 100.0) / dist : na
+    float qCap = (strategy.equity * maxLev) / close
+    float qty  = math.min(qR, qCap)
+
+    if not na(qty) and qty > 0
+        entryPrice  := close
+        stopPrice   := sl
+        targetPrice := tp
+        riskDist    := dist
+        posQty      := qty
+        entryBar    := bar_index
+        strategy.entry("Long", strategy.long, qty = qty,
+             comment       = "LONG " + str.tostring(close, format.mintick),
+             alert_message = f_payload("entry", "long", close, qty, sl, tp))
+
+if canShort and shortSignal
+    float sl   = close + atrVal * atrStop
+    float dist = sl - close
+    float tp   = close - dist * rrRatio
+    float qR   = dist > 0 ? (strategy.equity * riskPct / 100.0) / dist : na
+    float qCap = (strategy.equity * maxLev) / close
+    float qty  = math.min(qR, qCap)
+
+    if not na(qty) and qty > 0
+        entryPrice  := close
+        stopPrice   := sl
+        targetPrice := tp
+        riskDist    := dist
+        posQty      := qty
+        entryBar    := bar_index
+        strategy.entry("Short", strategy.short, qty = qty,
+             comment       = "SHORT " + str.tostring(close, format.mintick),
+             alert_message = f_payload("entry", "short", close, qty, sl, tp))
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  7. EXITS  —  OCO bracket, plus optional 1R trailing
+// ═══════════════════════════════════════════════════════════════════════════════
+if isLong
+    // Trail: once price clears 1R, ratchet the stop up behind ATR.
+    if useTrail and not na(riskDist) and close > entryPrice + riskDist
+        stopPrice := math.max(stopPrice, close - atrVal * trailMult)
+
+    strategy.exit("Long Exit", from_entry = "Long",
+         stop          = stopPrice,
+         limit         = targetPrice,
+         comment_profit= "TP",
+         comment_loss  = "SL",
+         alert_message = f_payload("exit", "long", close, math.abs(strategy.position_size), stopPrice, targetPrice))
+
+if isShort
+    if useTrail and not na(riskDist) and close < entryPrice - riskDist
+        stopPrice := math.min(stopPrice, close + atrVal * trailMult)
+
+    strategy.exit("Short Exit", from_entry = "Short",
+         stop          = stopPrice,
+         limit         = targetPrice,
+         comment_profit= "TP",
+         comment_loss  = "SL",
+         alert_message = f_payload("exit", "short", close, math.abs(strategy.position_size), stopPrice, targetPrice))
+
+// Flips are handled by canLong / canShort: an opposite signal reverses the
+// position through strategy.entry(), which closes the old leg and opens the new
+// one on the same bar. The old OCO bracket dies with the position.
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  8. VISUALS
+// ═══════════════════════════════════════════════════════════════════════════════
+plot(fastEMA,  "Fast EMA",  color.new(color.teal,   0), 2)
+plot(slowEMA,  "Slow EMA",  color.new(color.orange, 0), 2)
+plot(trendEMA, "Trend EMA", color.new(color.gray,  30), 2)
+
+plot(isLong  ? stopPrice   : na, "Stop L",   color.new(color.red,   0), style = plot.style_linebr, linewidth = 2)
+plot(isLong  ? targetPrice : na, "Target L", color.new(color.green, 0), style = plot.style_linebr, linewidth = 2)
+plot(isShort ? stopPrice   : na, "Stop S",   color.new(color.red,   0), style = plot.style_linebr, linewidth = 2)
+plot(isShort ? targetPrice : na, "Target S", color.new(color.green, 0), style = plot.style_linebr, linewidth = 2)
+
+plotshape(longSignal  and not isLong,  "Long signal",  shape.triangleup,   location.belowbar, color.new(color.green, 0), size = size.small)
+plotshape(shortSignal and not isShort, "Short signal", shape.triangledown, location.abovebar, color.new(color.red,   0), size = size.small)
+
+plot(posState, "Position state", display = display.data_window)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  9. STATE PANEL
+// ═══════════════════════════════════════════════════════════════════════════════
+var table panel = table.new(position.top_right, 2, 7, bgcolor = color.new(color.black, 20), border_width = 1)
+if showTable and barstate.islast
+    string stateTxt = isLong ? "LONG" : isShort ? "SHORT" : "FLAT"
+    color  stateCol = isLong ? color.new(color.green, 20) : isShort ? color.new(color.red, 20) : color.new(color.gray, 40)
+    table.cell(panel, 0, 0, "Trend Rider", bgcolor = color.new(color.black, 20), text_color = color.white, text_size = size.small)
+    table.cell(panel, 1, 0, syminfo.ticker, bgcolor = color.new(color.black, 20), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 1, "State",   text_color = color.white, text_size = size.small)
+    table.cell(panel, 1, 1, stateTxt,  bgcolor = stateCol, text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 2, "Entry",   text_color = color.white, text_size = size.small)
+    table.cell(panel, 1, 2, na(entryPrice)  ? "—" : str.tostring(entryPrice,  format.mintick), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 3, "Stop",    text_color = color.white, text_size = size.small)
+    table.cell(panel, 1, 3, na(stopPrice)   ? "—" : str.tostring(stopPrice,   format.mintick), text_color = color.new(color.red, 0), text_size = size.small)
+    table.cell(panel, 0, 4, "Target",  text_color = color.white, text_size = size.small)
+    table.cell(panel, 1, 4, na(targetPrice) ? "—" : str.tostring(targetPrice, format.mintick), text_color = color.new(color.green, 0), text_size = size.small)
+    table.cell(panel, 0, 5, "Qty",     text_color = color.white, text_size = size.small)
+    table.cell(panel, 1, 5, na(posQty)      ? "—" : str.tostring(posQty, "#.####"), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 6, "RSI / ATR", text_color = color.white, text_size = size.small)
+    table.cell(panel, 1, 6, str.tostring(rsiVal, "#.0") + " / " + str.tostring(atrVal, format.mintick), text_color = color.white, text_size = size.small)
